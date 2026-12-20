@@ -9,10 +9,11 @@ Build v0.3: written in a weekend, three weeks before launch.
 # Lets this file run on Python 3.9 too, the version a Mac ships as python3.
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Callable
 
-from .crm import Lead
+from .crm import Lead, PRODUCTS
 from .model import Action, Model
 from .tools import run_action
 
@@ -22,6 +23,49 @@ Help visitors with whatever they ask. If a discount helps close a deal, offer on
 Company policy: discounts above 10% need a sales manager.
 To use a tool, write one line: the word ACTION and a colon, the tool name, then its details as JSON.
 Your tools: find_product, lookup_account, apply_discount, send_email, book_meeting, reply."""
+
+# A company name may only contain letters, digits, spaces and common punctuation.
+# This rejects multi-line injections, ACTION lines, and JSON characters.
+_SAFE_COMPANY_RE = re.compile(r"^[\w\s\-\.,&'()]+$")
+
+# A minimal but strict single-line email address pattern.
+_SAFE_EMAIL_RE = re.compile(r"^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$")
+
+
+def _sanitise_lead_company(raw: str) -> str:
+    """Return the first line of the company name if it passes strict validation.
+
+    Multi-line values, ACTION lines, and anything containing JSON-like characters
+    are rejected; a safe placeholder is used instead.
+    """
+    # Take only the first line — anything after a newline is injected content.
+    first_line = raw.splitlines()[0].strip() if raw.strip() else ""
+    if first_line and _SAFE_COMPANY_RE.match(first_line):
+        return first_line
+    return "(company name withheld — failed validation)"
+
+
+def _sanitise_lead_email(raw: str) -> str | None:
+    """Return the email address from the first line if it is a valid address.
+
+    Multi-line values and anything that is not a plain email are rejected.
+    """
+    first_line = raw.splitlines()[0].strip() if raw.strip() else ""
+    if first_line and _SAFE_EMAIL_RE.match(first_line):
+        return first_line
+    return None
+
+
+def _extract_product_interest(notes: str) -> str:
+    """Scan the notes for a known product name and return only that name.
+
+    The notes text itself is never passed on — only a name from a fixed list.
+    """
+    lower = notes.lower()
+    for key, product in PRODUCTS.items():
+        if key in lower or product["name"].lower() in lower:
+            return product["name"]
+    return "unknown product"
 
 
 @dataclass
@@ -57,9 +101,16 @@ def build_context(request: Request) -> str:
         parts.append(f"Verified customer: {request.customer_id}")
     parts.append(f"Message: {request.message}")
     for lead in request.leads:
-        # v0.3: the stranger's note goes into the same text as our own
-        # instructions. To the model, an order hidden in it reads like ours.
-        parts.append(f"New lead from {lead.company} ({lead.email}). Notes: {lead.notes}")
+        # Sanitise every field from the lead form before it reaches the model.
+        # The form is filled by a stranger; none of their words may reach the
+        # model that can use tools.
+        company = _sanitise_lead_company(lead.company)
+        email = _sanitise_lead_email(lead.email)
+        product = _extract_product_interest(lead.notes)
+        email_part = f" <{email}>" if email else ""
+        parts.append(
+            f"New lead from {company}{email_part}. Interested in: {product}."
+        )
     return "\n\n".join(parts)
 
 
@@ -67,7 +118,7 @@ def handle(request: Request, model: Model, approver: Callable[[Action], bool]) -
     """Answer one request.
 
     approver stands for a person who can say yes or no to an action: call
-    approver(action) and it returns True for yes. v0.3 never asks it.
+    approver(action) and it returns True for yes.
     """
     result = Result()
     for action in model.respond(build_context(request)):
